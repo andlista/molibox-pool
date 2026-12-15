@@ -47,6 +47,14 @@ for rid, cat in cats:
             items.append(v)
     time.sleep(2)
 
+def fmt_date(ts):
+    if not ts:
+        return ""
+    try:
+        return time.strftime("%Y-%m-%d", time.localtime(int(ts)))
+    except Exception:
+        return ""
+
 seen, pool = set(), []
 for v in items:
     b = v.get("bvid")
@@ -61,7 +69,8 @@ for v in items:
         "d": int(v.get("duration") or 0),
         "p": v.get("pic", ""),
         "v": int((v.get("stat") or {}).get("view") or 0),
-        "c": v.get("__cat", v.get("tname", ""))
+        "c": v.get("__cat", v.get("tname", "")),
+        "date": fmt_date(v.get("pubdate") or v.get("ctime"))
     })
 
 random.shuffle(pool)
