@@ -1,9 +1,14 @@
-import json, time, random, re, requests
+import json, time, random, re, hashlib, urllib.parse, os
+import requests
+
+BJ = 8 * 3600  # 北京时间偏移
+CAP = 180      # 池子上限
 
 s = requests.Session()
 s.headers.update({
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-    "Referer": "https://www.bilibili.com/"
+    "Referer": "https://www.bilibili.com/",
+    "Accept": "application/json, text/plain, */*",
 })
 try:
     s.get("https://www.bilibili.com/", timeout=10)
@@ -13,93 +18,222 @@ except Exception:
 AD = re.compile(r"广告|恰饭|商单|硬广|软广|商务合作|品牌合作|合作推广|推广合作|联合出品|联合呈现|特约赞助|特约播出")
 BLACK = re.compile(r"绯闻|八卦|塌房|吃瓜|恋情|官宣|出轨|离婚|饭圈|直播回放|直播剪辑|切片|带货|明星争议|炒作|爆料", re.I)
 
-def get(url):
-    try:
-        r = s.get(url, timeout=15)
-        return r.json()
-    except Exception:
-        return None
+# ---------------- wbi 签名（B站现在的接口校验） ----------------
+MIX = [46,47,18,2,53,8,23,32,15,50,10,31,58,3,45,35,27,43,5,49,33,9,42,19,29,28,14,39,12,38,41,13,
+       37,48,7,16,24,55,40,61,26,17,0,1,60,51,30,4,22,25,54,21,56,59,6,63,57,62,11,36,20,34,44,52]
+WBI = None
 
-def fmt_date(ts):
+def init_wbi():
+    global WBI
+    try:
+        j = s.get("https://api.bilibili.com/x/web-interface/nav", timeout=15).json()
+        w = j["data"]["wbi_img"]
+        img = w["img_url"].rsplit("/", 1)[1].split(".")[0]
+        sub = w["sub_url"].rsplit("/", 1)[1].split(".")[0]
+        raw = img + sub
+        WBI = "".join(raw[i] for i in MIX)[:32]
+        print("[wbi] 签名密钥已获取")
+    except Exception as e:
+        WBI = None
+        print("[wbi] 获取失败，改用不签名请求：", e)
+
+def sign(params):
+    p = dict(params)
+    p["wts"] = int(time.time())
+    p = {k: "".join(ch for ch in str(v) if ch not in "!'()*") for k, v in sorted(p.items())}
+    q = urllib.parse.urlencode(p)
+    p["w_rid"] = hashlib.md5((q + WBI).encode()).hexdigest()
+    return p
+
+FAIL = []
+
+def api(url, params=None, tag="", tries=2):
+    """带重试，并把真实返回码打印出来，不再静默吞错"""
+    for i in range(tries):
+        try:
+            p = dict(params or {})
+            if WBI:
+                p = sign(p)
+            j = s.get(url, params=p, timeout=20).json()
+            if j.get("code") == 0:
+                return j
+            print(f"  ! {tag} 返回 code={j.get('code')} ({j.get('message')})")
+        except Exception as e:
+            print(f"  ! {tag} 请求异常 {type(e).__name__}")
+        if i < tries - 1:
+            time.sleep(4 + i * 4)
+    FAIL.append(tag)
+    return None
+
+def parse_dur(x):
+    """秒数 / '12:34' / '1:02:03' 统一成秒"""
+    if isinstance(x, (int, float)):
+        return int(x)
+    try:
+        p = [int(i) for i in str(x).split(":")]
+        if len(p) == 3:
+            return p[0] * 3600 + p[1] * 60 + p[2]
+        if len(p) == 2:
+            return p[0] * 60 + p[1]
+        return p[0]
+    except Exception:
+        return 0
+
+def bj_date(ts):
     if not ts:
         return ""
     try:
-        return time.strftime("%Y-%m-%d", time.localtime(int(ts)))
+        return time.strftime("%Y-%m-%d", time.gmtime(int(ts) + BJ))
     except Exception:
         return ""
 
 now = time.time()
+init_wbi()
+raw = []
 
-items = []
-
-# 通道1：热门（强时效）
-d = get("https://api.bilibili.com/x/web-interface/popular?ps=50&pn=1")
-if d and d.get("code") == 0:
-    for v in d.get("data", {}).get("list", []):
-        v["__cat"] = v.get("tname", "")
-        items.append(v)
-time.sleep(3)
-
-# 通道2：分区探索（减少娱乐，增加科普/生活/旅游/鬼畜等）
-cats = [
-    (36, "知识"), (188, "科技"), (160, "生活"), (250, "旅游"),
-    (211, "美食"), (217, "动物"), (119, "鬼畜"), (129, "舞蹈"),
-    (155, "时尚"), (234, "运动"), (1, "动画"), (4, "游戏"),
-    (181, "影视"), (5, "娱乐")
-]
-for rid, cat in cats:
-    d = get(f"https://api.bilibili.com/x/web-interface/ranking/v2?rid={rid}&type=all")
-    if d and d.get("code") == 0:
-        for v in d.get("data", {}).get("list", []):
-            v["__cat"] = cat
-            items.append(v)
-    time.sleep(2)
-
-seen, pool = set(), []
-for v in items:
-    b = v.get("bvid")
-    t = v.get("title", "")
-    if not b or b in seen:
-        continue
-    if AD.search(t) or BLACK.search(t):
-        continue
-
-    pub = int(v.get("pubdate") or v.get("ctime") or 0)
-    # 强时效：优先3天内；分区探索放宽到10天
-    cat = v.get("__cat") or v.get("tname", "")
-    if cat in ("娱乐", "影视"):
-        # 娱乐影视严格限制时效和数量
-        if pub and (now - pub) > 5 * 86400:
-            continue
-    else:
-        if pub and (now - pub) > 10 * 86400:
-            continue
-
-    seen.add(b)
-    pool.append({
-        "b": b,
-        "t": t,
-        "u": (v.get("owner") or {}).get("name", ""),
-        "d": int(v.get("duration") or 0),
+def push(v, src_group):
+    """把不同接口的字段统一成一套（b/t/u/d/p/v/c/g/pub）"""
+    o = v.get("owner") or {}
+    st = v.get("stat") or {}
+    raw.append({
+        "b": v.get("bvid", ""),
+        "t": (v.get("title") or "").strip(),
+        "u": o.get("name") or v.get("author") or "",
+        "d": parse_dur(v.get("duration")),
         "p": v.get("pic", ""),
-        "v": int((v.get("stat") or {}).get("view") or 0),
-        "c": cat,
-        "date": fmt_date(pub)
+        "v": int(st.get("view") or v.get("play") or 0),
+        "c": v.get("tname") or src_group,
+        "g": src_group,
+        "pub": int(v.get("pubdate") or v.get("ctime") or 0),
     })
 
-# 配额倾斜：娱乐/影视最多保留少量
-normal = [x for x in pool if x["c"] not in ("娱乐", "影视")]
-ent = [x for x in pool if x["c"] in ("娱乐", "影视")]
-random.shuffle(normal)
-random.shuffle(ent)
-pool = normal + ent[:10]
+# ============ 通道1：热门榜翻 5 页（250 条，最稳的基础盘） ============
+for pn in range(1, 6):
+    j = api("https://api.bilibili.com/x/web-interface/popular", {"ps": 50, "pn": pn}, tag=f"热门第{pn}页")
+    n = 0
+    if j:
+        for v in (j.get("data") or {}).get("list", []):
+            push(v, "热门")
+            n += 1
+    print(f"[通道1] 热门 第{pn}页 → {n} 条")
+    time.sleep(3 + random.random() * 2)
+
+base = len(raw)
+print(f"[通道1] 小计 {base} 条\n")
+
+# ============ 通道2：相关推荐滚雪球（从长片扩散，长片多、内容垂直） ============
+# 种子：热门里按时长从长到短挑，每个分类只取一个，最多 10 个
+seeds, used_cat = [], set()
+for v in sorted([x for x in raw if x["b"] and x["d"] > 0], key=lambda y: -y["d"]):
+    c = v["c"]
+    if not c or c in used_cat:
+        continue
+    used_cat.add(c)
+    seeds.append(v)
+    if len(seeds) >= 10:
+        break
+
+print(f"[通道2] 种子分类：{', '.join(x['c'] for x in seeds)}\n")
+n_related = 0
+for i, sd in enumerate(seeds, 1):
+    j = api("https://api.bilibili.com/x/web-interface/archive/related", {"bvid": sd["b"]},
+            tag=f"相关推荐{i}({sd['c']})", tries=1)
+    n = 0
+    if j:
+        for v in (j.get("data") or []):
+            push(v, sd["c"])
+            n += 1
+            n_related += 1
+    print(f"[通道2] 相关推荐 {i}/{len(seeds)} [{sd['c']}] → {n} 条")
+    time.sleep(3 + random.random() * 2)
+
+print(f"\n[抓取] 合计原始 {len(raw)} 条（热门 {base} + 相关 {n_related}）| 失败项 {FAIL if FAIL else '无'}\n")
+
+# ============ 清洗 ============
+seen, cands = set(), []
+for x in raw:
+    if not x["b"] or not x["t"] or x["b"] in seen:
+        continue
+    if AD.search(x["t"]) or BLACK.search(x["t"]):
+        continue
+    if x["d"] < 45:                        # 45 秒以下的碎片直接不要
+        continue
+    days = 5 if x["g"] in ("娱乐", "影视") else 25
+    if x["pub"] and (now - x["pub"]) > days * 86400:
+        continue
+    seen.add(x["b"])
+    x["date"] = bj_date(x["pub"])
+    cands.append(x)
+
+print(f"[清洗] 去重 + 去广告八卦 + 时效 + 时长后剩 {len(cands)} 条")
+
+# ============ 旧池续命：这次抓少了就用上次还在保质期的补 ============
+old = []
+if os.path.exists("pool.json"):
+    try:
+        d = json.load(open("pool.json", encoding="utf-8"))
+        for x in d.get("pool", []):
+            try:
+                pub = time.mktime(time.strptime(x.get("date", ""), "%Y-%m-%d")) - BJ
+            except Exception:
+                pub = 0
+            if not x.get("b") or x.get("b") in seen or int(x.get("d") or 0) < 45:
+                continue
+            if pub and (now - pub) > 40 * 86400:
+                continue
+            old.append({
+                "b": x["b"], "t": x.get("t", ""), "u": x.get("u", ""),
+                "d": int(x.get("d") or 0), "p": x.get("p", ""),
+                "v": int(x.get("v") or 0), "c": x.get("c", ""),
+                "g": x.get("g") or x.get("c", ""), "date": x.get("date", ""), "pub": 0,
+            })
+        print(f"[续命] 旧池可用 {len(old)} 条")
+    except Exception as e:
+        print("[续命] 旧池读取失败：", e)
+
+# ============ 分层组包：长片保底，短片限量 ============
+def build(src, cap=CAP):
+    ent = [x for x in src if x["g"] in ("娱乐", "影视")]
+    main = [x for x in src if x["g"] not in ("娱乐", "影视")]
+    random.shuffle(ent)
+    random.shuffle(main)
+    longs = [x for x in main if x["d"] >= 600]
+    mids = [x for x in main if 120 <= x["d"] < 600]
+    shorts = [x for x in main if 45 <= x["d"] < 120]
+    pick = longs[:60] + mids[:110] + ent[:10]
+    if len(pick) < cap:
+        pick += shorts[:cap - len(pick)]
+    if len(pick) < cap:
+        rest = [x for x in (mids + longs) if x not in pick]
+        pick += rest[:cap - len(pick)]
+    random.shuffle(pick)
+    return pick[:cap]
+
+pool = build(cands)
+if len(pool) < CAP and old:
+    have = {x["b"] for x in pool}
+    extra = [x for x in old if x["b"] not in have]
+    extra.sort(key=lambda x: -x["d"])
+    pool = build(cands + extra)
+
+pool = pool[:CAP]
 random.shuffle(pool)
-pool = pool[:180]
+
+n_long = sum(1 for x in pool if x["d"] >= 600)
+n_mid = sum(1 for x in pool if 120 <= x["d"] < 600)
+n_short = sum(1 for x in pool if x["d"] < 120)
+from collections import Counter
+dist = Counter(x["g"] for x in pool)
+for x in pool:
+    x.pop("pub", None)
 
 with open("pool.json", "w", encoding="utf-8") as f:
-    json.dump({
-        "ts": time.strftime("%Y-%m-%dT%H:%M"),
-        "pool": pool
-    }, f, ensure_ascii=False, indent=2)
+    json.dump({"ts": time.strftime("%Y-%m-%dT%H:%M", time.gmtime(time.time() + BJ)), "pool": pool},
+              f, ensure_ascii=False, indent=2)
 
-print("done", len(pool))
+print(f"\n[结果] 写盘 {len(pool)} 条")
+print(f"[时长] 长片(≥10分) {n_long} | 中片(2-10分) {n_mid} | 短片(<2分) {n_short}")
+print(f"[分组] {dict(dist)}")
+if len(pool) < 120:
+    print("\n!! 警告：只拿到 %d 条，正常应该 180，请翻上去看 [!] 日志" % len(pool))
+print("\ndone", len(pool))
