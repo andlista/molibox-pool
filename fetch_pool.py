@@ -123,15 +123,19 @@ print(f"[通道1] 小计 {base} 条\n")
 
 # ============ 通道2：相关推荐滚雪球（从长片扩散，长片多、内容垂直） ============
 # 种子：热门里按时长从长到短挑，每个分类只取一个，最多 10 个
-seeds, used_cat = [], set()
-for v in sorted([x for x in raw if x["b"] and x["d"] > 0], key=lambda y: -y["d"]):
+# 种子优先挑 15-40 分钟的片（这种片扩散出来的相关推荐也偏长），不够再用 5-15 分钟补
+gold = [x for x in raw if x["b"] and 900 <= x["d"] <= 2400]
+silver = [x for x in raw if x["b"] and 300 <= x["d"] < 900]
+seeds, cat_cnt = [], {}
+for v in gold + silver:
     c = v["c"]
-    if not c or c in used_cat:
+    if not c or cat_cnt.get(c, 0) >= 2:   # 每个分类最多出 2 个种子
         continue
-    used_cat.add(c)
+    cat_cnt[c] = cat_cnt.get(c, 0) + 1
     seeds.append(v)
-    if len(seeds) >= 10:
+    if len(seeds) >= 24:
         break
+print(f"[通道2] 15-40分钟种子 {len(gold)} 个可选，实际用 {len(seeds)} 个")
 
 print(f"[通道2] 种子分类：{', '.join(x['c'] for x in seeds)}\n")
 n_related = 0
@@ -192,20 +196,37 @@ if os.path.exists("pool.json"):
         print("[续命] 旧池读取失败：", e)
 
 # ============ 分层组包：长片保底，短片限量 ============
+# 五段配额：5-15分 / 15-25分 / 25-40分 / 5分以下 / 40分以上
+QUOTA = [45, 62, 40, 20, 13]
+
+def band(d):
+    if 300 <= d < 900:
+        return 0
+    if 900 <= d < 1500:
+        return 1
+    if 1500 <= d <= 2400:
+        return 2
+    if d < 300:
+        return 3
+    return 4
+
 def build(src, cap=CAP):
     ent = [x for x in src if x["g"] in ("娱乐", "影视")]
     main = [x for x in src if x["g"] not in ("娱乐", "影视")]
     random.shuffle(ent)
-    random.shuffle(main)
-    longs = [x for x in main if x["d"] >= 600]
-    mids = [x for x in main if 120 <= x["d"] < 600]
-    shorts = [x for x in main if 45 <= x["d"] < 120]
-    pick = longs[:60] + mids[:110] + ent[:10]
+    buckets = [[], [], [], [], []]
+    for x in main:
+        buckets[band(x["d"])].append(x)
+    for b in buckets:
+        random.shuffle(b)
+    pick = []
+    for i, q in enumerate(QUOTA):
+        pick += buckets[i][:q]
     if len(pick) < cap:
-        pick += shorts[:cap - len(pick)]
-    if len(pick) < cap:
-        rest = [x for x in (mids + longs) if x not in pick]
+        rest = [x for x in main if x not in pick]
+        random.shuffle(rest)
         pick += rest[:cap - len(pick)]
+    pick += ent[:10]
     random.shuffle(pick)
     return pick[:cap]
 
@@ -219,9 +240,9 @@ if len(pool) < CAP and old:
 pool = pool[:CAP]
 random.shuffle(pool)
 
-n_long = sum(1 for x in pool if x["d"] >= 600)
-n_mid = sum(1 for x in pool if 120 <= x["d"] < 600)
-n_short = sum(1 for x in pool if x["d"] < 120)
+seg_cnt = [0, 0, 0, 0, 0]
+for x in pool:
+    seg_cnt[band(x["d"])] += 1
 from collections import Counter
 dist = Counter(x["g"] for x in pool)
 for x in pool:
@@ -232,7 +253,7 @@ with open("pool.json", "w", encoding="utf-8") as f:
               f, ensure_ascii=False, indent=2)
 
 print(f"\n[结果] 写盘 {len(pool)} 条")
-print(f"[时长] 长片(≥10分) {n_long} | 中片(2-10分) {n_mid} | 短片(<2分) {n_short}")
+print(f"[时长] 5-15分 {seg_cnt[0]} | 15-25分 {seg_cnt[1]} | 25-40分 {seg_cnt[2]} | <5分 {seg_cnt[3]} | >40分 {seg_cnt[4]}")
 print(f"[分组] {dict(dist)}")
 if len(pool) < 120:
     print("\n!! 警告：只拿到 %d 条，正常应该 180，请翻上去看 [!] 日志" % len(pool))
