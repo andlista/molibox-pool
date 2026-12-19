@@ -91,7 +91,7 @@ now = time.time()
 init_wbi()
 raw = []
 
-def push(v, src_group):
+def push(v, src_group, old=False):
     """把不同接口的字段统一成一套（b/t/u/d/p/v/c/g/pub）"""
     o = v.get("owner") or {}
     st = v.get("stat") or {}
@@ -105,6 +105,7 @@ def push(v, src_group):
         "c": v.get("tname") or src_group,
         "g": src_group,
         "pub": int(v.get("pubdate") or v.get("ctime") or 0),
+        "old": old,
     })
 
 # ============ 通道1：热门榜翻 5 页（250 条，最稳的基础盘） ============
@@ -151,6 +152,23 @@ for i, sd in enumerate(seeds, 1):
     print(f"[通道2] 相关推荐 {i}/{len(seeds)} [{sd['c']}] → {n} 条")
     time.sleep(3 + random.random() * 2)
 
+# ============ 通道3：每周必看往期（官方精选，专补 15-40 分钟的老片库存） ============
+n_series = 0
+j = api("https://api.bilibili.com/x/web-interface/popular/series/list", tag="每周必看期数")
+if j:
+    numbers = [x.get("number") for x in (j.get("data") or {}).get("list", [])][:20]
+    print(f"\n[通道3] 最近 20 期：{numbers}")
+    for num in numbers:
+        jj = api("https://api.bilibili.com/x/web-interface/popular/series/one", {"number": num}, tag=f"每周必看第{num}期")
+        n = 0
+        if jj:
+            for v in (jj.get("data") or {}).get("list", []):
+                push(v, "每周必看", old=True)
+                n += 1
+                n_series += 1
+        print(f"[通道3] 第{num}期 → {n} 条")
+        time.sleep(2 + random.random() * 2)
+
 print(f"\n[抓取] 合计原始 {len(raw)} 条（热门 {base} + 相关 {n_related}）| 失败项 {FAIL if FAIL else '无'}\n")
 
 # ============ 清洗 ============
@@ -161,6 +179,8 @@ for x in raw:
     if AD.search(x["t"]) or BLACK.search(x["t"]):
         continue
     if x["d"] < 45:                        # 45 秒以下的碎片直接不要
+        continue
+    if x.get("old") and not (900 <= x["d"] <= 2400):
         continue
     days = 5 if x["g"] in ("娱乐", "影视") else 25
     if x["pub"] and (now - x["pub"]) > days * 86400:
@@ -216,7 +236,10 @@ def build(src, cap=CAP):
     random.shuffle(ent)
     buckets = [[], [], [], [], []]
     for x in main:
-        buckets[band(x["d"])].append(x)
+        bd = band(x["d"])
+        if x.get("old") and bd not in (1, 2):
+            continue
+        buckets[bd].append(x)
     for b in buckets:
         random.shuffle(b)
     pick = []
